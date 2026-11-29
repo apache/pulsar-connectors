@@ -64,6 +64,7 @@ public class MqttSinkIntegrationTest {
     private static final String RECONNECT_TEST_TOPIC = "pulsar/mqtt/e2e/reconnect";
     private static final DockerImageName MOSQUITTO_IMAGE = DockerImageName.parse("eclipse-mosquitto:2");
 
+    // Pinned so testReconnectAfterBrokerRestart keeps the same host port after the container restarts.
     private final int brokerHostPort = findFreePort();
 
     private final GenericContainer<?> mqttContainer = new GenericContainer<>(MOSQUITTO_IMAGE)

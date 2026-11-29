@@ -19,13 +19,16 @@
 package org.apache.pulsar.io.mqtt;
 
 import com.hivemq.client.mqtt.MqttClient;
+import com.hivemq.client.mqtt.MqttClientState;
 import com.hivemq.client.mqtt.datatypes.MqttQos;
+import com.hivemq.client.mqtt.lifecycle.MqttClientConnectedContext;
 import com.hivemq.client.mqtt.lifecycle.MqttClientDisconnectedContext;
 import com.hivemq.client.mqtt.lifecycle.MqttDisconnectSource;
 import com.hivemq.client.mqtt.mqtt5.Mqtt5AsyncClient;
 import com.hivemq.client.mqtt.mqtt5.Mqtt5ClientBuilder;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
@@ -44,6 +47,7 @@ import org.apache.pulsar.io.core.annotations.IOType;
 @Slf4j
 public class MqttSink implements Sink<byte[]> {
 
+    private final CompletableFuture<Void> closeSignal = new CompletableFuture<>();
     private MqttSinkConfig mqttSinkConfig;
     private Mqtt5AsyncClient mqttClient;
     private MqttQos mqttQos;
@@ -65,8 +69,11 @@ public class MqttSink implements Sink<byte[]> {
         if (mqttSinkConfig.isSslEnabled()) {
             builder = builder.sslWithDefaultConfig();
         }
-        builder = builder.automaticReconnectWithDefaultConfig();
-        builder = builder.addDisconnectedListener(this::logDisconnected);
+        if (mqttSinkConfig.isReconnectEnabled()) {
+            builder = builder.automaticReconnectWithDefaultConfig();
+        }
+        builder = builder.addDisconnectedListener(this::onDisconnected)
+                .addConnectedListener(this::onConnected);
 
         mqttClient = buildClient(builder);
         if (StringUtils.isNotBlank(mqttSinkConfig.getUsername())) {
@@ -96,13 +103,44 @@ public class MqttSink implements Sink<byte[]> {
         return builder.buildAsync();
     }
 
+    private void onDisconnected(MqttClientDisconnectedContext context) {
+        var reconnector = context.getReconnector();
+        if (closeSignal.isDone()) {
+            reconnector.reconnect(false);
+        } else if (reconnector.isReconnect()) {
+            // The default listener has set the backoff. Wait on it in a future that close() can release early.
+            long delayNanos = reconnector.getDelay(TimeUnit.NANOSECONDS);
+            CompletableFuture<Void> retryDelay = new CompletableFuture<Void>()
+                    .completeOnTimeout(null, delayNanos, TimeUnit.NANOSECONDS);
+            reconnector.delay(0, TimeUnit.NANOSECONDS)
+                    .reconnectWhen(CompletableFuture.anyOf(retryDelay, closeSignal), (ignored, error) -> {
+                        if (closeSignal.isDone()) {
+                            reconnector.reconnect(false);
+                            retryDelay.complete(null);
+                        }
+                    });
+        }
+        logDisconnected(context);
+    }
+
+    // An attempt already in progress when close() runs may still complete.
+    private void onConnected(MqttClientConnectedContext context) {
+        if (closeSignal.isDone()) {
+            mqttClient.disconnect();
+        }
+    }
+
     private void logDisconnected(MqttClientDisconnectedContext context) {
-        if (context.getSource() == MqttDisconnectSource.USER) {
+        if (closeSignal.isDone() || context.getSource() == MqttDisconnectSource.USER) {
             log.info("MQTT connection to {}:{} closed.",
                     mqttSinkConfig.getServerHost(), mqttSinkConfig.getServerPort());
         } else {
-            log.warn("MQTT connection to {}:{} lost, reconnecting automatically.",
-                    mqttSinkConfig.getServerHost(), mqttSinkConfig.getServerPort(), context.getCause());
+            Throwable cause = context.getCause();
+            log.warn("MQTT connection to {}:{} disconnected, reconnect={}, attempts={}, cause={}",
+                    mqttSinkConfig.getServerHost(), mqttSinkConfig.getServerPort(),
+                    context.getReconnector().isReconnect(), context.getReconnector().getAttempts(), cause.getMessage());
+            log.debug("MQTT disconnect details for {}:{}",
+                    mqttSinkConfig.getServerHost(), mqttSinkConfig.getServerPort(), cause);
         }
     }
 
@@ -144,8 +182,13 @@ public class MqttSink implements Sink<byte[]> {
         return StringUtils.isNotBlank(dynamicTopic) ? dynamicTopic : defaultTopic;
     }
 
+    MqttClientState clientState() {
+        return mqttClient.getState();
+    }
+
     @Override
     public void close() {
+        closeSignal.complete(null);
         if (mqttClient == null) {
             return;
         }

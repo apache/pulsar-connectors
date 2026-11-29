@@ -99,6 +99,12 @@ public class MqttSinkConfig implements Serializable {
     private boolean cleanStart = true;
 
     @FieldDoc(
+            defaultValue = "true",
+            help = "Automatically reconnect after a failed connection attempt or unexpected disconnect "
+                    + "using the client default backoff. Set to false to disable automatic reconnect.")
+    private boolean reconnectEnabled = true;
+
+    @FieldDoc(
             defaultValue = "false",
             help = "Enable SSL/TLS with the client default SSL configuration.")
     private boolean sslEnabled = false;

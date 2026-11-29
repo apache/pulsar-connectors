@@ -51,6 +51,7 @@ public class MqttSinkConfigTest {
         assertEquals(config.getKeepAliveIntervalSec(), 45);
         assertEquals(config.getConnectionTimeoutMs(), 15000L);
         assertTrue(config.isCleanStart());
+        assertFalse(config.isReconnectEnabled());
         assertFalse(config.isSslEnabled());
     }
 
@@ -65,6 +66,17 @@ public class MqttSinkConfigTest {
         assertEquals(config.getTopic(), "test/topic");
         assertEquals(config.getClientId(), "pulsar-mqtt-test");
         assertEquals(config.getQos(), 1);
+        assertTrue(config.isReconnectEnabled());
+    }
+
+    @Test
+    public void loadReconnectDisabledFromMapTest() throws IOException {
+        Map<String, Object> map = baseConfigMap();
+        map.put("reconnectEnabled", false);
+
+        MqttSinkConfig config = MqttSinkConfig.load(map, Mockito.mock(SinkContext.class));
+
+        assertFalse(config.isReconnectEnabled());
     }
 
     @Test

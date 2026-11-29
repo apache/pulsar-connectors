@@ -26,4 +26,5 @@ qos: 1
 keepAliveIntervalSec: 45
 connectionTimeoutMs: 15000
 cleanStart: true
+reconnectEnabled: false
 sslEnabled: false
