@@ -18,24 +18,53 @@
  */
 package org.apache.pulsar.io.mqtt;
 
+import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.fail;
+import com.hivemq.client.mqtt.MqttClientConfig;
+import com.hivemq.client.mqtt.MqttClientState;
+import com.hivemq.client.mqtt.lifecycle.MqttClientDisconnectedContext;
+import com.hivemq.client.mqtt.lifecycle.MqttClientReconnector;
+import com.hivemq.client.mqtt.lifecycle.MqttDisconnectSource;
 import com.hivemq.client.mqtt.mqtt5.Mqtt5AsyncClient;
+import com.hivemq.client.mqtt.mqtt5.Mqtt5ClientBuilder;
 import com.hivemq.client.mqtt.mqtt5.message.connect.Mqtt5ConnectBuilder;
 import com.hivemq.client.mqtt.mqtt5.message.connect.connack.Mqtt5ConnAck;
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.Appender;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
 import org.apache.pulsar.functions.api.Record;
 import org.apache.pulsar.io.core.SinkContext;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class MqttSinkTest {
@@ -66,6 +95,80 @@ public class MqttSinkTest {
     @Test
     public void closeShouldBeSafeWhenSinkWasNeverOpened() {
         new MqttSink().close();
+    }
+
+    @Test
+    public void clientShouldDisableReconnectWhenConfigured() {
+        Map<String, Object> config = baseConfigMap();
+        config.put("reconnectEnabled", false);
+        MqttSink sink = newSinkWithOpenedClient(mock(Mqtt5AsyncClient.class), config);
+
+        assertFalse(clientConfigOf(sink).getAutomaticReconnect().isPresent());
+    }
+
+    @DataProvider(name = "reconnectSettings")
+    public Object[][] reconnectSettings() {
+        return new Object[][] {{true}, {false}};
+    }
+
+    @Test(dataProvider = "reconnectSettings")
+    public void disconnectShouldOnlyLogStackTraceAtDebug(boolean reconnect) {
+        Map<String, Object> config = baseConfigMap();
+        config.put("reconnectEnabled", reconnect);
+        MqttSink sink = newSinkWithOpenedClient(mock(Mqtt5AsyncClient.class), config);
+        Throwable cause = new IllegalStateException("broker unavailable");
+        MqttClientReconnector reconnector = mock(MqttClientReconnector.class, Mockito.RETURNS_SELF);
+        when(reconnector.isReconnect()).thenReturn(reconnect);
+        when(reconnector.getAttempts()).thenReturn(2);
+        MqttClientDisconnectedContext context = mock(MqttClientDisconnectedContext.class);
+        when(context.getSource()).thenReturn(MqttDisconnectSource.CLIENT);
+        when(context.getCause()).thenReturn(cause);
+        when(context.getReconnector()).thenReturn(reconnector);
+
+        List<LogEvent> events = captureDisconnectLogs(sink, context);
+
+        assertEquals(events.size(), 2);
+        LogEvent warning = events.get(0);
+        assertEquals(warning.getLevel(), Level.WARN);
+        assertNull(warning.getThrown(), "WARN must not include the stack trace");
+        String message = warning.getMessage().getFormattedMessage();
+        assertTrue(message.contains("localhost:1883"));
+        assertTrue(message.contains("reconnect=" + reconnect));
+        assertTrue(message.contains("attempts=2"));
+        assertTrue(message.contains("broker unavailable"));
+        assertEquals(events.get(1).getLevel(), Level.DEBUG);
+        assertSame(events.get(1).getThrown(), cause);
+    }
+
+    @Test(timeOut = 20_000)
+    public void closeAfterFailedOpenShouldCancelPendingReconnect() throws Exception {
+        int port = freePort();
+        Map<String, Object> config = baseConfigMap();
+        config.put("serverHost", "127.0.0.1");
+        config.put("serverPort", port);
+        config.put("clientId", "mqtt-sink-close-cancels-reconnect");
+        config.put("connectionTimeoutMs", 500L);
+
+        MqttSink sink = new MqttSink();
+        try {
+            sink.open(config, mock(SinkContext.class));
+            fail("open should time out when the broker is unreachable");
+        } catch (TimeoutException expected) {
+            await().atMost(5, TimeUnit.SECONDS)
+                    .until(() -> sink.clientState() == MqttClientState.DISCONNECTED_RECONNECT);
+        } finally {
+            sink.close();
+        }
+
+        // Make the broker reachable while the previously queued attempt would still be waiting.
+        try (ServerSocket server = new ServerSocket(port, 1, InetAddress.getByName("127.0.0.1"))) {
+            server.setSoTimeout(4_000);
+            try (Socket accepted = server.accept()) {
+                fail("MQTT client connected after close(), state=" + sink.clientState());
+            } catch (SocketTimeoutException expected) {
+            }
+        }
+        assertEquals(sink.clientState(), MqttClientState.DISCONNECTED);
     }
 
     @Test
@@ -113,6 +216,35 @@ public class MqttSinkTest {
         assertEquals(sink.resolveTopic(record), "test/topic");
     }
 
+    private static MqttClientConfig clientConfigOf(MqttSink sink) {
+        ArgumentCaptor<Mqtt5ClientBuilder> builder = ArgumentCaptor.forClass(Mqtt5ClientBuilder.class);
+        verify(sink).buildClient(builder.capture());
+        return builder.getValue().buildAsync().getConfig();
+    }
+
+    private static List<LogEvent> captureDisconnectLogs(MqttSink sink, MqttClientDisconnectedContext context) {
+        List<LogEvent> events = new ArrayList<>();
+        Appender appender = mock(Appender.class);
+        when(appender.getName()).thenReturn("mqtt-sink-test");
+        when(appender.isStarted()).thenReturn(true);
+        doAnswer(invocation -> {
+            events.add(((LogEvent) invocation.getArgument(0)).toImmutable());
+            return null;
+        }).when(appender).append(any(LogEvent.class));
+        Logger logger = (Logger) LogManager.getLogger(MqttSink.class);
+        Level originalLevel = logger.getLevel();
+        logger.addAppender(appender);
+        logger.setLevel(Level.DEBUG);
+        try {
+            var listeners = clientConfigOf(sink).getDisconnectedListeners();
+            listeners.get(listeners.size() - 1).onDisconnected(context);
+        } finally {
+            logger.removeAppender(appender);
+            logger.setLevel(originalLevel);
+        }
+        return events;
+    }
+
     private MqttSink newSinkWithOpenedClient(Mqtt5AsyncClient mqttClient) {
         return newSinkWithOpenedClient(mqttClient, baseConfigMap());
     }
@@ -132,6 +264,12 @@ public class MqttSinkTest {
             return sink;
         } catch (Exception e) {
             throw new AssertionError("Failed to initialize MqttSink test fixture", e);
+        }
+    }
+
+    private static int freePort() throws IOException {
+        try (ServerSocket socket = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            return socket.getLocalPort();
         }
     }
 
