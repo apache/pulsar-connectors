@@ -34,6 +34,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
@@ -104,6 +105,7 @@ public class KinesisSink extends AbstractAwsConnector implements Sink<GenericObj
     private static final int FALSE = 0;
     private static final int TRUE = 1;
     private volatile int previousPublishFailed = FALSE;
+    private volatile boolean closed;
     private static final AtomicIntegerFieldUpdater<KinesisSink> IS_PUBLISH_FAILED =
             AtomicIntegerFieldUpdater.newUpdater(KinesisSink.class, "previousPublishFailed");
 
@@ -144,18 +146,30 @@ public class KinesisSink extends AbstractAwsConnector implements Sink<GenericObj
 
     @Override
     public void close() {
-        if (scheduledExecutor != null) {
-            scheduledExecutor.shutdownNow();
-        }
-        if (kinesisProducer != null) {
-            kinesisProducer.flush();
-            kinesisProducer.destroy();
+        // stop scheduling retries: destroy() fails all in-flight records, which would otherwise be retried forever
+        closed = true;
+        try {
+            if (kinesisProducer != null) {
+                kinesisProducer.flush();
+                kinesisProducer.destroy();
+            }
+        } finally {
+            // the executor threads are not daemon threads and would keep the JVM alive after the instance is closed
+            if (scheduledExecutor != null) {
+                scheduledExecutor.shutdownNow();
+            }
         }
         LOG.info("Kinesis sink stopped.");
     }
 
+    // visible for testing, allows replacing the native KPL producer with a mock
+    KinesisProducer createKinesisProducer(KinesisProducerConfiguration kinesisConfig) {
+        return new KinesisProducer(kinesisConfig);
+    }
+
     @Override
     public void open(Map<String, Object> config, SinkContext sinkContext) throws IOException {
+        closed = false;
         scheduledExecutor = Executors.newSingleThreadScheduledExecutor();
         kinesisSinkConfig = KinesisSinkConfig.load(config, sinkContext);
         this.sinkContext = sinkContext;
@@ -204,7 +218,7 @@ public class KinesisSink extends AbstractAwsConnector implements Sink<GenericObj
         kinesisConfig.setAggregationEnabled(kinesisSinkConfig.isAggregationEnabled());
 
         this.streamName = kinesisSinkConfig.getAwsKinesisStreamName();
-        this.kinesisProducer = new KinesisProducer(kinesisConfig);
+        this.kinesisProducer = createKinesisProducer(kinesisConfig);
         this.objectMapper = new ObjectMapper();
         if (kinesisSinkConfig.isJsonIncludeNonNulls()) {
             objectMapper.setSerializationInclusion(JsonInclude.Include.NON_NULL);
@@ -304,13 +318,25 @@ public class KinesisSink extends AbstractAwsConnector implements Sink<GenericObj
             if (kinesisSink.sinkContext != null) {
                 kinesisSink.sinkContext.recordMetric(METRICS_TOTAL_FAILURE, 1);
             }
-            if (backoff != null) {
+            if (backoff != null && !kinesisSink.closed) {
                 long nextDelay = backoff.next();
                 LOG.info("[{}] Retry to publish message for replicator of {}-{} after {} ms.", kinesisSink.streamName,
                         resultContext.getPartitionId(), resultContext.getRecordSequence(), nextDelay);
-                kinesisSink.scheduledExecutor.schedule(() -> kinesisSink.sendUserRecord(this),
-                        nextDelay, TimeUnit.MICROSECONDS);
+                try {
+                    kinesisSink.scheduledExecutor.schedule(() -> {
+                        if (!kinesisSink.closed) {
+                            kinesisSink.sendUserRecord(this);
+                        }
+                    }, nextDelay, TimeUnit.MILLISECONDS);
+                } catch (RejectedExecutionException e) {
+                    // the sink was closed concurrently, the record is not acked and will be redelivered
+                    LOG.info("[{}] Sink is closed, not retrying to publish message for replicator of {}-{}",
+                            kinesisSink.streamName, resultContext.getPartitionId(), resultContext.getRecordSequence());
+                    recycle();
+                }
             } else {
+                // either no retries are configured or the sink is closed, in which case the record is not acked
+                // and will be redelivered
                 recycle();
             }
         }
